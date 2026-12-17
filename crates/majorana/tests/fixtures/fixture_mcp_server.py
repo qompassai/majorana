@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Fixture MCP server for grove's tests: speaks the modern era
+"""Fixture MCP server for majorana's tests: speaks the modern era
 (2026-07-28) over stdio — server/discover, tools/list,
 resources/list, resources/read, tools/call.
 

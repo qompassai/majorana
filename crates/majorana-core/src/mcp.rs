@@ -31,7 +31,7 @@ fn meta_params(extra: Value) -> Value {
         "_meta": {
             "io.modelcontextprotocol/protocolVersion": PROTOCOL_VERSION,
             "io.modelcontextprotocol/clientCapabilities": {},
-            "io.modelcontextprotocol/clientInfo": {"name": "grove", "version": "0.1.0"}
+            "io.modelcontextprotocol/clientInfo": {"name": "majorana", "version": "0.1.0"}
         }
     });
     if let (Some(p), Some(e)) = (params.as_object_mut(), extra.as_object()) {

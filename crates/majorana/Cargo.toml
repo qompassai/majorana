@@ -1,0 +1,15 @@
+[package]
+name = "majorana"
+edition.workspace = true
+license.workspace = true
+version.workspace = true
+description = "majorana: the estate's materialized MCP filesystem projection on btrfs — generator, gate daemon, and helper client in one binary."
+
+[dependencies]
+majorana-core = { path = "../majorana-core" }
+serde_json = "1"
+libc = "0.2"
+
+[[bin]]
+name = "majorana"
+path = "src/main.rs"

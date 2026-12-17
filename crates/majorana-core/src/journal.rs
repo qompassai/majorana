@@ -4,7 +4,7 @@
 //! historical invocation can be re-inspected against the exact
 //! catalog snapshot that authorized it — the audit property the
 //! FUSE design cannot offer (its catalog evaporates at unmount).
-//! Snapshots of the journal subvolume (taken by the `grove`
+//! Snapshots of the journal subvolume (taken by the `majorana`
 //! binary) make the history tamper-evident.
 
 use serde::{Deserialize, Serialize};
@@ -89,7 +89,7 @@ impl Journal {
     }
 }
 
-/// Read back all entries (used by tests and by `grove bench`
+/// Read back all entries (used by tests and by `majorana bench`
 /// verification; the file is plain JSONL by design).
 pub fn read_entries(path: &Path) -> Result<Vec<JournalEntry>, String> {
     let text = std::fs::read_to_string(path).map_err(|e| format!("journal read: {e}"))?;
@@ -109,7 +109,8 @@ mod tests {
 
     #[test]
     fn append_and_read_back() {
-        let dir = std::env::temp_dir().join(format!("grove-journal-test-{}", std::process::id()));
+        let dir =
+            std::env::temp_dir().join(format!("majorana-journal-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let mut j = Journal::open(&dir).expect("open");
         let e = JournalEntry {

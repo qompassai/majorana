@@ -1,9 +1,9 @@
 [package]
-name = "grove-core"
+name = "majorana-core"
 edition.workspace = true
 license.workspace = true
 version.workspace = true
-description = "Framework-free core for grove: MCP catalog discovery, the materialized-projection naming law, tree generation, the invocation gate policy, and the audit journal."
+description = "Framework-free core for majorana: MCP catalog discovery, the materialized-projection naming law, tree generation, the invocation gate policy, and the audit journal."
 
 [dependencies]
 serde = { version = "1", features = ["derive"] }

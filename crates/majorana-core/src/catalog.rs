@@ -11,7 +11,7 @@ use std::path::PathBuf;
 /// One `[mcp_servers.<name>]` entry from the config of record.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ServerConfig {
-    /// Absent for remote (URL) servers: grove projects stdio
+    /// Absent for remote (URL) servers: majorana projects stdio
     /// servers; a remote entry becomes a named gap in the
     /// catalog, never a parse failure.
     #[serde(default)]
@@ -22,7 +22,7 @@ pub struct ServerConfig {
     pub cwd: Option<PathBuf>,
     #[serde(default)]
     pub env: BTreeMap<String, String>,
-    /// A config may disable a server; grove never starts those.
+    /// A config may disable a server; majorana never starts those.
     #[serde(default)]
     pub enabled: Option<bool>,
 }

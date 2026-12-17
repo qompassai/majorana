@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/grove-core", "crates/grove"]
+members = ["crates/majorana-core", "crates/majorana"]
 
 [workspace.package]
 edition = "2024"

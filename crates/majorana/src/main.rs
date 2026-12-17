@@ -1,33 +1,33 @@
-//! grove — the estate's materialized MCP filesystem projection
+//! majorana — the estate's materialized MCP filesystem projection
 //! on btrfs.
 //!
 //! One binary, three roles (dual-usability: the same surface is
 //! driven by hand from a shell and by code through the library):
 //!
-//! - `grove gen`    — discover the fleet catalog and materialize
+//! - `majorana gen`    — discover the fleet catalog and materialize
 //!   a new generation: a read-only btrfs snapshot of the staging
 //!   subvolume, with `fleet/current` flipped to it atomically.
-//! - `grove gate`   — the invocation gate daemon: the sole
+//! - `majorana gate`   — the invocation gate daemon: the sole
 //!   holder of server sessions, listening on one Unix socket.
-//!   Every generated tool script execs `grove call`, which talks
+//!   Every generated tool script execs `majorana call`, which talks
 //!   only to this socket. Caller identity is SO_PEERCRED; the
-//!   policy is grove-core's `decide()`; every decision lands in
+//!   policy is majorana-core's `decide()`; every decision lands in
 //!   the append-only journal subvolume.
-//! - `grove call`   — the helper client the scripts exec.
+//! - `majorana call`   — the helper client the scripts exec.
 //!
-//! Plus the operator surface: `grove seat` (per-seat snapshot
-//! clone with allowlist-by-absence), `grove bench` (the study's
-//! acceptance measurements), `grove census`, `grove
-//! journal-snapshot`, `grove direct-call` / `direct-read`.
+//! Plus the operator surface: `majorana seat` (per-seat snapshot
+//! clone with allowlist-by-absence), `majorana bench` (the study's
+//! acceptance measurements), `majorana census`, `majorana
+//! journal-snapshot`, `majorana direct-call` / `direct-read`.
 
-use grove_core::catalog::{Catalog, ServerConfig, parse_config};
-use grove_core::generate::{
+use majorana_core::catalog::{Catalog, ServerConfig, parse_config};
+use majorana_core::generate::{
     GenOptions, census_tree, generate, rewrite_scripts_for_seat, tree_hash,
 };
-use grove_core::journal::{Journal, JournalEntry, now_ts, read_entries};
-use grove_core::mcp::{McpClient, discover_server};
-use grove_core::naming::{merged_tool_filename, name_component};
-use grove_core::policy::{Allowlist, Decision, decide};
+use majorana_core::journal::{Journal, JournalEntry, now_ts, read_entries};
+use majorana_core::mcp::{McpClient, discover_server};
+use majorana_core::naming::{merged_tool_filename, name_component};
+use majorana_core::policy::{Allowlist, Decision, decide};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::io::{BufRead, BufReader, Read, Write};
@@ -44,7 +44,7 @@ fn main() {
     let code = match run(&args) {
         Ok(code) => code,
         Err(e) => {
-            eprintln!("grove: {e}");
+            eprintln!("majorana: {e}");
             1
         }
     };
@@ -68,7 +68,7 @@ fn run(args: &[String]) -> Result<i32, String> {
 }
 
 fn usage() -> String {
-    "usage: grove <gen|gate|call|seat|bench|census|journal-snapshot|direct-call|direct-read> [options]".to_string()
+    "usage: majorana <gen|gate|call|seat|bench|census|journal-snapshot|direct-call|direct-read> [options]".to_string()
 }
 
 /// Minimal `--key value` option parsing (no boolean flags; the
@@ -210,7 +210,7 @@ fn cmd_gen(opts: &Opts) -> Result<i32, String> {
     let helper = opts
         .opt("helper")
         .map(PathBuf::from)
-        .unwrap_or_else(|| std::env::current_exe().unwrap_or_else(|_| PathBuf::from("grove")));
+        .unwrap_or_else(|| std::env::current_exe().unwrap_or_else(|_| PathBuf::from("majorana")));
     let socket = opts
         .opt("socket")
         .map(PathBuf::from)
@@ -240,9 +240,9 @@ fn cmd_gen(opts: &Opts) -> Result<i32, String> {
     // workers keep the pace at the slowest server's shape
     // without the contention multiplier.
     const DISCOVERY_WORKERS: usize = 12;
-    let mut discovered: Vec<(String, u128, grove_core::catalog::ServerCatalog)> = Vec::new();
+    let mut discovered: Vec<(String, u128, majorana_core::catalog::ServerCatalog)> = Vec::new();
     for chunk in enabled.chunks(DISCOVERY_WORKERS) {
-        let part: Vec<(String, u128, grove_core::catalog::ServerCatalog)> =
+        let part: Vec<(String, u128, majorana_core::catalog::ServerCatalog)> =
             std::thread::scope(|scope| {
                 let handles: Vec<_> = chunk
                     .iter()
@@ -461,8 +461,9 @@ fn handle_request(state: &GateState, stream: &UnixStream, line: &str) -> Value {
         .map(str::to_string);
     let seat = req.get("seat").and_then(Value::as_str).map(str::to_string);
     let catalog_sha = generation_catalog_sha(state, generation);
-    let args_sha =
-        grove_core::catalog::sha256_hex(grove_core::catalog::canonical_json(&arguments).as_bytes());
+    let args_sha = majorana_core::catalog::sha256_hex(
+        majorana_core::catalog::canonical_json(&arguments).as_bytes(),
+    );
 
     let mut entry = JournalEntry {
         ts: now_ts(),
@@ -484,12 +485,12 @@ fn handle_request(state: &GateState, stream: &UnixStream, line: &str) -> Value {
         entry.duration_ms = started.elapsed().as_millis() as u64;
         let mut journal = state.journal.lock().unwrap();
         if let Err(e) = journal.append(entry) {
-            eprintln!("grove gate: journal append failed: {e}");
+            eprintln!("majorana gate: journal append failed: {e}");
         } else if journal.entries_written() % 50 == 0 {
             let n = journal.entries_written();
             drop(journal);
             if let Err(e) = journal_snapshot(&state.root, n) {
-                eprintln!("grove gate: journal snapshot failed: {e}");
+                eprintln!("majorana gate: journal snapshot failed: {e}");
             }
         }
         response
@@ -517,7 +518,7 @@ fn handle_request(state: &GateState, stream: &UnixStream, line: &str) -> Value {
                     client.discover()?;
                     let tools = client.tools_list()?;
                     let mut cat = Catalog::default();
-                    cat.servers.push(grove_core::catalog::ServerCatalog {
+                    cat.servers.push(majorana_core::catalog::ServerCatalog {
                         name: server.to_string(),
                         status: "ok".to_string(),
                         server_info: None,
@@ -639,7 +640,7 @@ fn cmd_gate(opts: &Opts) -> Result<i32, String> {
         UnixListener::bind(&socket).map_err(|e| format!("bind {}: {e}", socket.display()))?;
     std::fs::set_permissions(&socket, std::fs::Permissions::from_mode(0o600))
         .map_err(|e| format!("chmod socket: {e}"))?;
-    eprintln!("grove gate: listening on {}", socket.display());
+    eprintln!("majorana gate: listening on {}", socket.display());
     for conn in listener.incoming() {
         match conn {
             Ok(stream) => {
@@ -648,7 +649,7 @@ fn cmd_gate(opts: &Opts) -> Result<i32, String> {
                     let _ = serve_conn(&state, stream);
                 });
             }
-            Err(e) => eprintln!("grove gate: accept failed: {e}"),
+            Err(e) => eprintln!("majorana gate: accept failed: {e}"),
         }
     }
     Ok(0)

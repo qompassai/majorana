@@ -1,9 +1,9 @@
-# grove
+# majorana
 
 The estate's materialized MCP filesystem projection: the whole
 MCP fleet as a real filesystem tree on btrfs.
 
-`grove gen` discovers every server in the config of record
+`majorana gen` discovers every server in the config of record
 (`~/.codex/config.toml` shape), and materializes the catalog as
 files: resources and skills as real files, every tool as a
 generated executable script. Each generation is a read-only
@@ -13,7 +13,7 @@ past date is a browsable tree, and any invocation can be
 re-inspected against the exact catalog that authorized it.
 
 Generated scripts hold **no credentials**. Each execs
-`grove call`, which talks to one Unix socket: the `grove gate`
+`majorana call`, which talks to one Unix socket: the `majorana gate`
 daemon. The gate is the only process holding server sessions.
 Caller identity is `SO_PEERCRED`; policy is annotation-keyed
 (read-only tools allowed, write-shaped tools allowlist-gated,
@@ -29,14 +29,14 @@ addition mcpfs omits.
 
 ## Commands
 
-- `grove gen --config <toml> --root <dir>` — new generation.
-- `grove gate --config <toml> --root <dir>` — the gate daemon.
-- `grove call --socket <s> --server <s> --tool <t> --generation <n> --schema-sha256 <h> -- '<json>'` — the helper the scripts exec.
-- `grove seat --root <dir> --name <seat> --allowlist <file>` — per-seat snapshot clone with allowlist-by-absence.
-- `grove bench --config <toml> --root <dir> --server <s> --tool <t> --args '<json>'` — direct vs gate-path latency.
-- `grove census --root <dir>` — tree census + hash of a generation.
-- `grove journal-snapshot --root <dir>` — snapshot the journal subvolume.
-- `grove direct-call` / `grove direct-read` — unmediated debugging paths (no gate, no journal).
+- `majorana gen --config <toml> --root <dir>` — new generation.
+- `majorana gate --config <toml> --root <dir>` — the gate daemon.
+- `majorana call --socket <s> --server <s> --tool <t> --generation <n> --schema-sha256 <h> -- '<json>'` — the helper the scripts exec.
+- `majorana seat --root <dir> --name <seat> --allowlist <file>` — per-seat snapshot clone with allowlist-by-absence.
+- `majorana bench --config <toml> --root <dir> --server <s> --tool <t> --args '<json>'` — direct vs gate-path latency.
+- `majorana census --root <dir>` — tree census + hash of a generation.
+- `majorana journal-snapshot --root <dir>` — snapshot the journal subvolume.
+- `majorana direct-call` / `majorana direct-read` — unmediated debugging paths (no gate, no journal).
 
 Layout under `--root`: `fleet/` (staging subvolume,
 `gen-NNNN` snapshots, `current` symlink), `journal/`

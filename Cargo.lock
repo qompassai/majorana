@@ -79,26 +79,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "grove"
-version = "0.1.0"
-dependencies = [
- "grove-core",
- "libc",
- "serde_json",
-]
-
-[[package]]
-name = "grove-core"
-version = "0.1.0"
-dependencies = [
- "serde",
- "serde_json",
- "sha2",
- "toml",
- "xattr",
-]
-
-[[package]]
 name = "hashbrown"
 version = "0.17.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -131,6 +111,26 @@ name = "linux-raw-sys"
 version = "0.12.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "32a66949e030da00e8c7d4434b251670a91556f4144941d37452769c25d58a53"
+
+[[package]]
+name = "majorana"
+version = "0.1.0"
+dependencies = [
+ "libc",
+ "majorana-core",
+ "serde_json",
+]
+
+[[package]]
+name = "majorana-core"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "sha2",
+ "toml",
+ "xattr",
+]
 
 [[package]]
 name = "memchr"

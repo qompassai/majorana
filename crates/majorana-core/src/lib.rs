@@ -1,4 +1,4 @@
-//! grove-core: the framework-free core of grove, the estate's
+//! majorana-core: the framework-free core of majorana, the estate's
 //! materialized MCP filesystem projection.
 //!
 //! - `catalog`: fleet configuration + discovered catalog model.

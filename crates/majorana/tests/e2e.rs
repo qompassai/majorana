@@ -5,10 +5,10 @@
 //! root lives on a real btrfs pool; the generator and gate are
 //! filesystem-agnostic below the snapshot layer).
 
-use grove_core::catalog::{Catalog, parse_config};
-use grove_core::generate::{GenOptions, generate};
-use grove_core::journal::read_entries;
-use grove_core::mcp::discover_server;
+use majorana_core::catalog::{Catalog, parse_config};
+use majorana_core::generate::{GenOptions, generate};
+use majorana_core::journal::read_entries;
+use majorana_core::mcp::discover_server;
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
@@ -22,7 +22,7 @@ fn fixture_path() -> PathBuf {
 }
 
 fn temp_root(tag: &str) -> PathBuf {
-    let dir = std::env::temp_dir().join(format!("grove-e2e-{tag}-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("majorana-e2e-{tag}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     dir
@@ -50,7 +50,7 @@ fn socket_request(socket: &Path, request: &serde_json::Value) -> serde_json::Val
 #[test]
 fn full_pipeline() {
     let root = temp_root("pipe");
-    let grove_bin = env!("CARGO_BIN_EXE_grove");
+    let majorana_bin = env!("CARGO_BIN_EXE_majorana");
     let config_path = root.join("config.toml");
     let fixture = fixture_path();
     std::fs::write(
@@ -80,7 +80,7 @@ fn full_pipeline() {
     // the acceptance deployment snapshots it afterwards).
     let tree = root.join("fleet").join("gen-0001");
     let gen_opts = GenOptions {
-        helper_path: PathBuf::from(grove_bin),
+        helper_path: PathBuf::from(majorana_bin),
         socket_path: root.join("gate.sock"),
     };
     let report = generate(&catalog, 1, &tree, &gen_opts).expect("generate");
@@ -96,7 +96,7 @@ fn full_pipeline() {
 
     // Start the gate.
     let gate = GateProc(
-        Command::new(grove_bin)
+        Command::new(majorana_bin)
             .args([
                 "gate",
                 "--config",

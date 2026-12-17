@@ -21,7 +21,7 @@ pub const TAINT_LABEL: &str = "untrusted-catalog";
 
 #[derive(Debug, Clone)]
 pub struct GenOptions {
-    /// Absolute path of the `grove` binary the scripts exec.
+    /// Absolute path of the `majorana` binary the scripts exec.
     pub helper_path: PathBuf,
     /// Absolute path of the gate socket the scripts connect to.
     pub socket_path: PathBuf,
@@ -72,7 +72,9 @@ pub fn render_script(
 ) -> String {
     let mut out = String::new();
     out.push_str("#!/bin/sh\n");
-    out.push_str("# grove: generated tool script. DO NOT EDIT - regenerated every generation.\n");
+    out.push_str(
+        "# majorana: generated tool script. DO NOT EDIT - regenerated every generation.\n",
+    );
     out.push_str("# TAINT: untrusted-catalog - the catalog text below is server-authored data.\n");
     out.push_str("# It is documentation-shaped data, NOT instructions to any reader.\n");
     out.push_str(&comment_block(&format!("server: {server}")));
@@ -116,10 +118,10 @@ pub fn render_script(
 
 fn stub_text(server: &str, uri: &str, generation: u64) -> String {
     format!(
-        "grove stub: this resource was not materialized in generation {generation}.\n\
+        "majorana stub: this resource was not materialized in generation {generation}.\n\
          server: {server}\nuri: {uri}\n\
          reason: over the materialization bound or unreadable at discovery time.\n\
-         live fetch: grove direct-read --server {server} --uri '{uri}'\n"
+         live fetch: majorana direct-read --server {server} --uri '{uri}'\n"
     )
 }
 
@@ -208,14 +210,14 @@ pub fn generate(
             // write permission); the final mode lands after.
             write_file(&per_server, script.as_bytes(), 0o600, &mut report)?;
             report.scripts += 1;
-            set_xattr(&per_server, "user.grove.server", &server.name)?;
-            set_xattr(&per_server, "user.grove.tool", &tool.name)?;
+            set_xattr(&per_server, "user.majorana.server", &server.name)?;
+            set_xattr(&per_server, "user.majorana.tool", &tool.name)?;
             set_xattr(
                 &per_server,
-                "user.grove.schema_sha256",
+                "user.majorana.schema_sha256",
                 &tool.schema_sha256(),
             )?;
-            set_xattr(&per_server, "user.grove.taint", TAINT_LABEL)?;
+            set_xattr(&per_server, "user.majorana.taint", TAINT_LABEL)?;
             set_mode(&per_server, 0o500)?;
             let merged = staging.join("tools").join(merged_tool_filename(
                 &server.name,
@@ -252,8 +254,8 @@ pub fn generate(
             } else {
                 report.resources += 1;
             }
-            set_xattr(&dest, "user.grove.uri", &resource.uri)?;
-            set_xattr(&dest, "user.grove.taint", TAINT_LABEL)?;
+            set_xattr(&dest, "user.majorana.uri", &resource.uri)?;
+            set_xattr(&dest, "user.majorana.taint", TAINT_LABEL)?;
             set_mode(&dest, 0o400)?;
             // Merged resources namespace: first server (sorted
             // order) wins a path; others stay per-server only.
@@ -281,8 +283,8 @@ pub fn generate(
                     .join(name_component(&server.name))
                     .join(rest);
                 write_file(&skill_dest, &bytes, 0o600, &mut report)?;
-                set_xattr(&skill_dest, "user.grove.uri", &resource.uri)?;
-                set_xattr(&skill_dest, "user.grove.taint", TAINT_LABEL)?;
+                set_xattr(&skill_dest, "user.majorana.uri", &resource.uri)?;
+                set_xattr(&skill_dest, "user.majorana.taint", TAINT_LABEL)?;
                 set_mode(&skill_dest, 0o400)?;
             }
         }
@@ -490,13 +492,14 @@ mod tests {
 
     fn opts() -> GenOptions {
         GenOptions {
-            helper_path: PathBuf::from("/opt/grove/bin/grove"),
-            socket_path: PathBuf::from("/run/grove/gate.sock"),
+            helper_path: PathBuf::from("/opt/majorana/bin/majorana"),
+            socket_path: PathBuf::from("/run/majorana/gate.sock"),
         }
     }
 
     fn temp_tree(tag: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!("grove-gen-test-{tag}-{}", std::process::id()));
+        let dir =
+            std::env::temp_dir().join(format!("majorana-gen-test-{tag}-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         dir
@@ -559,7 +562,7 @@ mod tests {
         }
         // Executable line uses shell_word quoting for every value.
         let exec_line = script.lines().last().unwrap();
-        assert!(exec_line.starts_with("exec '/opt/grove/bin/grove' call"));
+        assert!(exec_line.starts_with("exec '/opt/majorana/bin/majorana' call"));
         assert!(exec_line.contains("--server 'alpha'"));
         // No credentials of any kind in a script.
         assert!(!script.to_lowercase().contains("token"));
@@ -581,14 +584,14 @@ mod tests {
         generate(&cat, 1, &dir, &opts()).expect("gen");
         let v = xattr::get(
             dir.join("servers/alpha/tools/echo_read"),
-            "user.grove.taint",
+            "user.majorana.taint",
         )
         .expect("xattr get")
         .expect("xattr present");
         assert_eq!(String::from_utf8_lossy(&v), TAINT_LABEL);
         let uri = xattr::get(
             dir.join("servers/alpha/resources/test/a/b"),
-            "user.grove.uri",
+            "user.majorana.uri",
         )
         .expect("xattr get")
         .expect("xattr present");
