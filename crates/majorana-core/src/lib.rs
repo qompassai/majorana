@@ -12,9 +12,14 @@
 //! - `policy`: the invocation gate's `decide()` (ADAPT #2).
 //! - `journal`: the append-only invocation journal whose entries
 //!   name the catalog generation behind every invocation.
+//! - `identity`: credential, grant, namespace, and review
+//!   primitives for the gate (agent-memory harvest step 1):
+//!   hash-only credentials, admin-gated minting, default-deny
+//!   grants, and the credential-bound proposer≠reviewer rule.
 
 pub mod catalog;
 pub mod generate;
+pub mod identity;
 pub mod journal;
 pub mod mcp;
 pub mod naming;

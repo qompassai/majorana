@@ -24,6 +24,16 @@ pub struct JournalEntry {
     pub caller_pid: u32,
     #[serde(default)]
     pub seat: Option<String>,
+    /// Credential-bound actor identity (harvest step 1): the
+    /// identity of the credential that authenticated this call,
+    /// written from the credential record — never from a
+    /// caller-supplied string. Absent on unauthenticated paths
+    /// (a gate running without a credential store).
+    #[serde(default)]
+    pub actor_identity: Option<String>,
+    /// The credential id behind `actor_identity`.
+    #[serde(default)]
+    pub actor_credential: Option<String>,
     pub server: String,
     pub tool: String,
     /// SHA-256 of the canonical JSON of the arguments — the
@@ -120,6 +130,8 @@ mod tests {
             caller_uid: 1000,
             caller_pid: 42,
             seat: Some("demo".into()),
+            actor_identity: Some("alice".into()),
+            actor_credential: Some("alice-1".into()),
             server: "alpha".into(),
             tool: "echo_read".into(),
             args_sha256: "def".into(),

@@ -18,12 +18,15 @@
 //! Plus the operator surface: `majorana seat` (per-seat snapshot
 //! clone with allowlist-by-absence), `majorana bench` (the study's
 //! acceptance measurements), `majorana census`, `majorana
-//! journal-snapshot`, `majorana direct-call` / `direct-read`.
+//! journal-snapshot`, `majorana direct-call` / `direct-read`, and
+//! `majorana id` (the harvest step-1 identity surface: credential,
+//! grant, and review administration against a store file).
 
 use majorana_core::catalog::{Catalog, ServerConfig, parse_config};
 use majorana_core::generate::{
     GenOptions, census_tree, generate, rewrite_scripts_for_seat, tree_hash,
 };
+use majorana_core::identity::{Actor, IdentityStore, MintSpec, Permission, Role};
 use majorana_core::journal::{Journal, JournalEntry, now_ts, read_entries};
 use majorana_core::mcp::{McpClient, discover_server};
 use majorana_core::naming::{merged_tool_filename, name_component};
@@ -63,12 +66,13 @@ fn run(args: &[String]) -> Result<i32, String> {
         "journal-snapshot" => cmd_journal_snapshot(&Opts::parse(rest)?),
         "direct-call" => cmd_direct_call(&Opts::parse(rest)?),
         "direct-read" => cmd_direct_read(&Opts::parse(rest)?),
+        "id" => cmd_id(rest),
         _ => Err(usage()),
     }
 }
 
 fn usage() -> String {
-    "usage: majorana <gen|gate|call|seat|bench|census|journal-snapshot|direct-call|direct-read> [options]".to_string()
+    "usage: majorana <gen|gate|call|seat|bench|census|journal-snapshot|direct-call|direct-read|id> [options]".to_string()
 }
 
 /// Minimal `--key value` option parsing (no boolean flags; the
@@ -365,6 +369,11 @@ struct GateState {
     journal: Mutex<Journal>,
     sessions: Mutex<HashMap<String, Arc<Mutex<Session>>>>,
     gen_sha_cache: Mutex<HashMap<u64, String>>,
+    /// Harvest step 1: the identity store file, when the gate was
+    /// started with `--credentials`. The store is re-read from
+    /// disk for every authenticated request, so revocation and
+    /// grant changes take effect immediately.
+    credentials_path: Option<PathBuf>,
 }
 
 struct Session {
@@ -451,8 +460,23 @@ fn handle_request(state: &GateState, stream: &UnixStream, line: &str) -> Value {
         Ok(v) => v,
         Err(e) => return json!({"ok": false, "error": format!("bad request JSON: {e}")}),
     };
-    let server = req.get("server").and_then(Value::as_str).unwrap_or("");
-    let tool_name = req.get("tool").and_then(Value::as_str).unwrap_or("");
+    let action = req
+        .get("action")
+        .and_then(Value::as_str)
+        .map(str::to_string);
+    let server = match req.get("server").and_then(Value::as_str) {
+        Some(s) => s,
+        None if action.is_some() => "identity",
+        None => "",
+    };
+    let tool_owned: String;
+    let tool_name = match req.get("tool").and_then(Value::as_str) {
+        Some(t) => t,
+        None => {
+            tool_owned = action.clone().unwrap_or_default();
+            &tool_owned
+        }
+    };
     let arguments = req.get("arguments").cloned().unwrap_or(json!({}));
     let generation = req.get("generation").and_then(Value::as_u64).unwrap_or(0);
     let presented = req
@@ -472,6 +496,8 @@ fn handle_request(state: &GateState, stream: &UnixStream, line: &str) -> Value {
         caller_uid: uid,
         caller_pid: pid,
         seat: seat.clone(),
+        actor_identity: None,
+        actor_credential: None,
         server: server.to_string(),
         tool: tool_name.to_string(),
         args_sha256: args_sha,
@@ -495,6 +521,56 @@ fn handle_request(state: &GateState, stream: &UnixStream, line: &str) -> Value {
         }
         response
     };
+
+    // Harvest step 1: credential authentication, when the gate
+    // runs with a credential store. The store is re-read from
+    // disk here, per request, so revocation and grant changes
+    // are effective immediately. Authentication failure is one
+    // generic denial at this surface — which part failed
+    // (unknown id, bad secret, revoked, expired) stays inside
+    // the core, so the gate is not an oracle for it. Attribution
+    // is written from the credential record, never from request
+    // fields: a request claiming another identity in a free
+    // field is journaled under the credential holder.
+    let mut identity_ctx: Option<(IdentityStore, Actor)> = None;
+    if let Some(path) = &state.credentials_path {
+        let authenticated = IdentityStore::load(path)
+            .map_err(|e| e.to_string())
+            .and_then(|store| {
+                let credential_id = req
+                    .get("credential_id")
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                let secret = req
+                    .get("credential_secret")
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                store
+                    .authenticate(credential_id, secret, now_ts())
+                    .map(|actor| (store, actor))
+                    .map_err(|e| e.to_string())
+            });
+        match authenticated {
+            Ok((store, actor)) => {
+                entry.actor_identity = Some(actor.identity.clone());
+                entry.actor_credential = Some(actor.credential_id.clone());
+                identity_ctx = Some((store, actor));
+            }
+            Err(_) => {
+                entry.decision = "deny: authentication failed".to_string();
+                return finish(
+                    &mut entry,
+                    json!({"ok": false, "error": "gate denied: authentication failed"}),
+                );
+            }
+        }
+    }
+
+    // Identity actions (propose / approve / reject) are served
+    // from the store, not from a server session.
+    if let Some(action_name) = &action {
+        return handle_identity_action(state, action_name, &req, identity_ctx, &mut entry, &finish);
+    }
 
     let cfg = match state.configs.get(server) {
         Some(c) if c.enabled != Some(false) => c.clone(),
@@ -562,6 +638,26 @@ fn handle_request(state: &GateState, stream: &UnixStream, line: &str) -> Value {
         }
     };
 
+    // Grant check (harvest step 1): with a credential store
+    // configured, the authenticated identity must hold a grant
+    // on this call's namespace — the server name — Read for a
+    // read-only tool, Write for a write-shaped one. No grant
+    // record, no access: the default is deny.
+    if let Some((store, actor)) = &identity_ctx {
+        let permission = if tool.annotations.is_read_only() {
+            Permission::Read
+        } else {
+            Permission::Write
+        };
+        if let Err(e) = store.require(actor, server, permission) {
+            entry.decision = format!("deny: {e}");
+            return finish(
+                &mut entry,
+                json!({"ok": false, "error": format!("gate denied: {e}")}),
+            );
+        }
+    }
+
     let seat_al = seat.as_deref().and_then(|s| seat_allowlist(state, s));
     if seat.is_some() && seat_al.is_none() {
         entry.decision = "deny: unknown seat".to_string();
@@ -612,6 +708,99 @@ fn handle_request(state: &GateState, stream: &UnixStream, line: &str) -> Value {
     }
 }
 
+fn save_identity(state: &GateState, store: &IdentityStore) -> Result<(), String> {
+    match &state.credentials_path {
+        Some(path) => store.save(path).map_err(|e| e.to_string()),
+        None => Err("no credential store configured".to_string()),
+    }
+}
+
+/// Serve one identity action (`propose`, `approve`, `reject`)
+/// against the gate's credential store. The actor is the
+/// authenticated credential from `handle_request`; the store
+/// mutation is saved before the response is journaled, so a
+/// reported decision is a persisted decision.
+fn handle_identity_action<F>(
+    state: &GateState,
+    action: &str,
+    req: &Value,
+    identity_ctx: Option<(IdentityStore, Actor)>,
+    entry: &mut JournalEntry,
+    finish: &F,
+) -> Value
+where
+    F: Fn(&mut JournalEntry, Value) -> Value,
+{
+    let (mut store, actor) = match identity_ctx {
+        Some(ctx) => ctx,
+        None => {
+            entry.decision = "deny: identity action without a credential store".to_string();
+            return finish(
+                entry,
+                json!({"ok": false, "error": "gate denied: identity actions require the gate to run with --credentials"}),
+            );
+        }
+    };
+    let deny = |entry: &mut JournalEntry, why: String| -> Value {
+        entry.decision = format!("deny: {why}");
+        finish(
+            entry,
+            json!({"ok": false, "error": format!("gate denied: {why}")}),
+        )
+    };
+    let allow = |entry: &mut JournalEntry, store: &IdentityStore, proposal: &Value| -> Value {
+        if let Err(e) = save_identity(state, store) {
+            entry.decision = format!("deny: {e}");
+            return finish(
+                entry,
+                json!({"ok": false, "error": format!("gate denied: {e}")}),
+            );
+        }
+        entry.decision = "allow".to_string();
+        entry.result = "ok".to_string();
+        finish(entry, json!({"ok": true, "proposal": proposal}))
+    };
+    match action {
+        "propose" => {
+            let namespace = req.get("namespace").and_then(Value::as_str).unwrap_or("");
+            let content = req
+                .get("content_sha256")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            match store.propose(&actor, namespace, content, now_ts()) {
+                Ok(p) => allow(
+                    entry,
+                    &store,
+                    &serde_json::to_value(&p).unwrap_or(Value::Null),
+                ),
+                Err(e) => deny(entry, e.to_string()),
+            }
+        }
+        "approve" | "reject" => {
+            let proposal_id = req.get("proposal_id").and_then(Value::as_u64).unwrap_or(0);
+            let supplied = req
+                .get("maintainer")
+                .and_then(Value::as_str)
+                .or_else(|| req.get("reviewer").and_then(Value::as_str));
+            match store.decide_proposal(
+                &actor,
+                proposal_id,
+                action == "approve",
+                supplied,
+                now_ts(),
+            ) {
+                Ok(p) => allow(
+                    entry,
+                    &store,
+                    &serde_json::to_value(&p).unwrap_or(Value::Null),
+                ),
+                Err(e) => deny(entry, e.to_string()),
+            }
+        }
+        _ => deny(entry, format!("unknown identity action {action}")),
+    }
+}
+
 fn cmd_gate(opts: &Opts) -> Result<i32, String> {
     let configs = load_config(opts.get("config")?)?;
     let root = PathBuf::from(opts.get("root")?);
@@ -626,6 +815,12 @@ fn cmd_gate(opts: &Opts) -> Result<i32, String> {
     let allowlist = std::fs::read_to_string(&allowlist_path)
         .map(|t| Allowlist::parse(&t))
         .unwrap_or_default();
+    let credentials_path = opts.opt("credentials").map(PathBuf::from);
+    if let Some(path) = &credentials_path {
+        // Fail closed (harvest A9): a gate that cannot load its
+        // credential store does not start.
+        IdentityStore::load(path).map_err(|e| format!("credentials: {e}"))?;
+    }
     let journal = Journal::open(&root.join("journal"))?;
     let state = Arc::new(GateState {
         configs,
@@ -634,6 +829,7 @@ fn cmd_gate(opts: &Opts) -> Result<i32, String> {
         journal: Mutex::new(journal),
         sessions: Mutex::new(HashMap::new()),
         gen_sha_cache: Mutex::new(HashMap::new()),
+        credentials_path,
     });
     let _ = std::fs::remove_file(&socket);
     let listener =
@@ -768,6 +964,15 @@ fn cmd_call(args: &[String]) -> Result<i32, String> {
     });
     if let Some(seat) = opts_map.get("seat") {
         request["seat"] = json!(seat);
+    }
+    // Harvest step 1: present the operator's credential, when
+    // one is in the environment (never argv — secrets do not
+    // ride command lines).
+    if let Ok(credential_id) = std::env::var("MAJORANA_CREDENTIAL_ID")
+        && let Ok(credential_secret) = std::env::var("MAJORANA_CREDENTIAL_SECRET")
+    {
+        request["credential_id"] = json!(credential_id);
+        request["credential_secret"] = json!(credential_secret);
     }
     let response = socket_request(&socket, &request)?;
     if response.get("ok").and_then(Value::as_bool) == Some(true) {
@@ -1096,4 +1301,222 @@ fn cmd_direct_read(opts: &Opts) -> Result<i32, String> {
         .write_all(&bytes)
         .map_err(|e| format!("write stdout: {e}"))?;
     Ok(0)
+}
+
+// ---------------------------------------------------------------- id
+
+fn id_usage() -> String {
+    "usage: majorana id <bootstrap|mint|revoke|grant|revoke-grant|list|propose|approve|reject|proposals> --store <path> [options]".to_string()
+}
+
+/// The acting credential for `id` administration comes from the
+/// environment, never argv: MAJORANA_CREDENTIAL_ID +
+/// MAJORANA_CREDENTIAL_SECRET.
+fn env_actor(store: &IdentityStore) -> Result<Actor, String> {
+    let credential_id = std::env::var("MAJORANA_CREDENTIAL_ID")
+        .map_err(|_| "MAJORANA_CREDENTIAL_ID is not set".to_string())?;
+    let secret = std::env::var("MAJORANA_CREDENTIAL_SECRET")
+        .map_err(|_| "MAJORANA_CREDENTIAL_SECRET is not set".to_string())?;
+    store
+        .authenticate(&credential_id, &secret, now_ts())
+        .map_err(|e| e.to_string())
+}
+
+fn print_json(value: &Value) -> Result<i32, String> {
+    println!(
+        "{}",
+        serde_json::to_string_pretty(value).map_err(|e| e.to_string())?
+    );
+    Ok(0)
+}
+
+fn load_store(path: &Path) -> Result<IdentityStore, String> {
+    IdentityStore::load(path).map_err(|e| e.to_string())
+}
+
+fn save_store(store: &IdentityStore, path: &Path) -> Result<(), String> {
+    store.save(path).map_err(|e| e.to_string())
+}
+
+fn cmd_id(args: &[String]) -> Result<i32, String> {
+    let (sub, rest) = args.split_first().ok_or_else(id_usage)?;
+    let opts = Opts::parse(rest)?;
+    let store_path = PathBuf::from(opts.get("store")?);
+    let sub_name = sub.as_str();
+    match sub_name {
+        "bootstrap" => {
+            let mut store = if store_path.exists() {
+                load_store(&store_path)?
+            } else {
+                IdentityStore::default()
+            };
+            let identity = opts.get("identity")?;
+            let credential_id = opts
+                .opt("credential-id")
+                .map(str::to_string)
+                .unwrap_or_else(|| format!("{identity}-admin"));
+            let minted = store
+                .mint(
+                    None,
+                    MintSpec {
+                        credential_id,
+                        identity: identity.to_string(),
+                        label: opts.opt("label").unwrap_or("bootstrap").to_string(),
+                        role: Role::Admin,
+                        expires_ts: None,
+                    },
+                    now_ts(),
+                )
+                .map_err(|e| e.to_string())?;
+            save_store(&store, &store_path)?;
+            print_json(&json!({
+                "credential_id": minted.record.credential_id,
+                "identity": minted.record.identity,
+                "role": "admin",
+                "secret": minted.secret_hex,
+                "note": "the secret is shown once, here; the store holds only its hash",
+            }))
+        }
+        "mint" => {
+            let mut store = load_store(&store_path)?;
+            let actor = env_actor(&store)?;
+            let identity = opts.get("identity")?;
+            let credential_id = opts
+                .opt("credential-id")
+                .map(str::to_string)
+                .unwrap_or_else(|| format!("{identity}-1"));
+            let expires_ts = opts
+                .opt("expires-ts")
+                .map(|v| v.parse::<f64>())
+                .transpose()
+                .map_err(|e: std::num::ParseFloatError| e.to_string())?;
+            let minted = store
+                .mint(
+                    Some(&actor),
+                    MintSpec {
+                        credential_id,
+                        identity: identity.to_string(),
+                        label: opts.opt("label").unwrap_or("key").to_string(),
+                        role: Role::parse(opts.get("role")?).map_err(|e| e.to_string())?,
+                        expires_ts,
+                    },
+                    now_ts(),
+                )
+                .map_err(|e| e.to_string())?;
+            save_store(&store, &store_path)?;
+            print_json(&json!({
+                "credential_id": minted.record.credential_id,
+                "identity": minted.record.identity,
+                "role": minted.record.role.as_str(),
+                "secret": minted.secret_hex,
+                "note": "the secret is shown once, here; the store holds only its hash",
+            }))
+        }
+        "revoke" => {
+            let mut store = load_store(&store_path)?;
+            let actor = env_actor(&store)?;
+            let credential_id = opts.get("credential-id")?;
+            store
+                .revoke(&actor, credential_id)
+                .map_err(|e| e.to_string())?;
+            save_store(&store, &store_path)?;
+            print_json(&json!({"revoked": credential_id}))
+        }
+        "grant" | "revoke-grant" => {
+            let mut store = load_store(&store_path)?;
+            let actor = env_actor(&store)?;
+            let identity = opts.get("identity")?;
+            let namespace = opts.get("namespace")?;
+            let permission =
+                Permission::parse(opts.get("permission")?).map_err(|e| e.to_string())?;
+            if sub_name == "grant" {
+                store
+                    .grant(&actor, identity, namespace, permission)
+                    .map_err(|e| e.to_string())?;
+            } else {
+                store
+                    .revoke_grant(&actor, identity, namespace, permission)
+                    .map_err(|e| e.to_string())?;
+            }
+            save_store(&store, &store_path)?;
+            print_json(&json!({
+                "identity": identity,
+                "namespace": namespace,
+                "permission": permission.as_str(),
+                "granted": sub_name == "grant",
+            }))
+        }
+        "list" => {
+            let store = load_store(&store_path)?;
+            let credentials: Vec<Value> = store
+                .credentials
+                .iter()
+                .map(|c| {
+                    json!({
+                        "credential_id": c.credential_id,
+                        "identity": c.identity,
+                        "label": c.label,
+                        "role": c.role.as_str(),
+                        "revoked": c.revoked,
+                        "expires_ts": c.expires_ts,
+                        "secret_sha256_prefix": c.secret_sha256.chars().take(12).collect::<String>(),
+                    })
+                })
+                .collect();
+            let grants: Vec<Value> = store
+                .grants
+                .iter()
+                .map(|g| {
+                    json!({
+                        "identity": g.identity,
+                        "namespace": g.namespace,
+                        "permissions": g.permissions.iter().map(|p| p.as_str()).collect::<Vec<_>>(),
+                    })
+                })
+                .collect();
+            print_json(&json!({
+                "credentials": credentials,
+                "grants": grants,
+                "proposals": store.proposals.len(),
+            }))
+        }
+        "propose" => {
+            let mut store = load_store(&store_path)?;
+            let actor = env_actor(&store)?;
+            let proposal = store
+                .propose(
+                    &actor,
+                    opts.get("namespace")?,
+                    opts.get("content-sha256")?,
+                    now_ts(),
+                )
+                .map_err(|e| e.to_string())?;
+            save_store(&store, &store_path)?;
+            print_json(&serde_json::to_value(&proposal).map_err(|e| e.to_string())?)
+        }
+        "approve" | "reject" => {
+            let mut store = load_store(&store_path)?;
+            let actor = env_actor(&store)?;
+            let proposal_id: u64 = opts
+                .get("proposal-id")?
+                .parse()
+                .map_err(|e: std::num::ParseIntError| e.to_string())?;
+            let proposal = store
+                .decide_proposal(
+                    &actor,
+                    proposal_id,
+                    sub_name == "approve",
+                    opts.opt("maintainer"),
+                    now_ts(),
+                )
+                .map_err(|e| e.to_string())?;
+            save_store(&store, &store_path)?;
+            print_json(&serde_json::to_value(&proposal).map_err(|e| e.to_string())?)
+        }
+        "proposals" => {
+            let store = load_store(&store_path)?;
+            print_json(&serde_json::to_value(&store.proposals).map_err(|e| e.to_string())?)
+        }
+        _ => Err(id_usage()),
+    }
 }
