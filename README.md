@@ -7,7 +7,8 @@ MCP fleet as a real filesystem tree on btrfs.
 (`~/.codex/config.toml` shape), and materializes the catalog as
 files: resources and skills as real files, every tool as a
 generated executable script. Each generation is a read-only
-btrfs snapshot; `fleet/current` flips to it atomically. Old
+btrfs snapshot; the `fleet/CURRENT` pointer file (a plain-text
+file naming the generation) flips to it atomically. Old
 generations are retained (newest 3) — the fleet's catalog on any
 past date is a browsable tree, and any invocation can be
 re-inspected against the exact catalog that authorized it.
@@ -39,6 +40,6 @@ addition mcpfs omits.
 - `majorana direct-call` / `majorana direct-read` — unmediated debugging paths (no gate, no journal).
 
 Layout under `--root`: `fleet/` (staging subvolume,
-`gen-NNNN` snapshots, `current` symlink), `journal/`
+`gen-NNNN` snapshots, `CURRENT` pointer file), `journal/`
 (subvolume) + `journal-snap-*`, `seats/<name>/`, `gate.sock`,
 `allowlist.txt`.

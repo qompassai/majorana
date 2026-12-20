@@ -6,7 +6,8 @@
 //!
 //! - `majorana gen`    — discover the fleet catalog and materialize
 //!   a new generation: a read-only btrfs snapshot of the staging
-//!   subvolume, with `fleet/current` flipped to it atomically.
+//!   subvolume, with the `fleet/CURRENT` pointer file flipped to
+//!   it atomically.
 //! - `majorana gate`   — the invocation gate daemon: the sole
 //!   holder of server sessions, listening on one Unix socket.
 //!   Every generated tool script execs `majorana call`, which talks
@@ -206,6 +207,73 @@ fn next_generation(fleet: &Path) -> u64 {
     max + 1
 }
 
+/// The current-generation pointer: a plain-text file `fleet/CURRENT`
+/// whose whole content is the current generation's name
+/// (`gen-NNNN`). Real-path by design (estate no-symlink doctrine,
+/// 2026-12-20): consumers read the file, parse the name strictly,
+/// and address `fleet/gen-NNNN` as a real path. Any failure —
+/// missing file, unparseable content, a named generation that
+/// does not exist — is a hard error; resolution never guesses
+/// (fail-closed).
+fn resolve_current(fleet: &Path) -> Result<u64, String> {
+    let pointer = fleet.join("CURRENT");
+    let text = match std::fs::read_to_string(&pointer) {
+        Ok(t) => t,
+        Err(e) => {
+            // A pre-redesign store carries the legacy `current`
+            // symlink instead. Name it, never follow it: the
+            // migration is a deliberate act, not a fallback.
+            if std::fs::symlink_metadata(fleet.join("current"))
+                .map(|m| m.file_type().is_symlink())
+                .unwrap_or(false)
+            {
+                return Err(
+                    "legacy `fleet/current` symlink present but no `fleet/CURRENT` file: \
+                     store not migrated to the real-path pointer"
+                        .to_string(),
+                );
+            }
+            return Err(format!("read CURRENT: {e}"));
+        }
+    };
+    let generation: u64 = text
+        .trim()
+        .strip_prefix("gen-")
+        .and_then(|s| s.parse().ok())
+        .ok_or("cannot resolve current generation")?;
+    if !fleet.join(gen_name(generation)).is_dir() {
+        return Err(format!(
+            "current generation {} does not exist",
+            gen_name(generation)
+        ));
+    }
+    Ok(generation)
+}
+
+/// Flip the current-generation pointer to `generation`. The new
+/// content is written in full to `CURRENT.tmp`, fsynced, then
+/// rename(2)d over `CURRENT` — the same atomic-swap primitive the
+/// old symlink flip used, on a regular file: a reader opens
+/// either the complete old pointer or the complete new one,
+/// never a partial write. The directory fsync after the rename
+/// carries the flip across a crash. Rollback is this same call
+/// with the previous generation's number.
+fn flip_current(fleet: &Path, generation: u64) -> Result<(), String> {
+    let tmp = fleet.join("CURRENT.tmp");
+    {
+        let mut f = std::fs::File::create(&tmp).map_err(|e| format!("write CURRENT.tmp: {e}"))?;
+        f.write_all(format!("{}\n", gen_name(generation)).as_bytes())
+            .map_err(|e| format!("write CURRENT.tmp: {e}"))?;
+        f.sync_all()
+            .map_err(|e| format!("fsync CURRENT.tmp: {e}"))?;
+    }
+    std::fs::rename(&tmp, fleet.join("CURRENT")).map_err(|e| format!("flip CURRENT: {e}"))?;
+    if let Ok(dir) = std::fs::File::open(fleet) {
+        let _ = dir.sync_all();
+    }
+    Ok(())
+}
+
 // ---------------------------------------------------------------- gen
 
 fn cmd_gen(opts: &Opts) -> Result<i32, String> {
@@ -296,8 +364,9 @@ fn cmd_gen(opts: &Opts) -> Result<i32, String> {
     let census = census_tree(&staging)?;
     let hash = tree_hash(&census);
 
-    // Snapshot read-only as the generation, then flip `current`
-    // atomically (symlink to a temp name + rename over).
+    // Snapshot read-only as the generation, then flip the
+    // `CURRENT` pointer file atomically (full write to a temp
+    // file + fsync + rename over).
     let gen_path = fleet.join(gen_name(generation));
     btrfs(&[
         "subvolume",
@@ -306,11 +375,7 @@ fn cmd_gen(opts: &Opts) -> Result<i32, String> {
         staging.to_str().ok_or("non-utf8")?,
         gen_path.to_str().ok_or("non-utf8")?,
     ])?;
-    let tmp_link = fleet.join("current.tmp");
-    let _ = std::fs::remove_file(&tmp_link);
-    std::os::unix::fs::symlink(gen_name(generation), &tmp_link)
-        .map_err(|e| format!("symlink current: {e}"))?;
-    std::fs::rename(&tmp_link, fleet.join("current")).map_err(|e| format!("flip current: {e}"))?;
+    flip_current(&fleet, generation)?;
 
     // Retention: keep the newest 3 generations.
     let mut gens: Vec<u64> = Vec::new();
@@ -1011,15 +1076,7 @@ fn cmd_seat(opts: &Opts) -> Result<i32, String> {
         Some(g) => g
             .parse()
             .map_err(|e: std::num::ParseIntError| e.to_string())?,
-        None => {
-            let current = std::fs::read_link(fleet.join("current"))
-                .map_err(|e| format!("read current: {e}"))?;
-            current
-                .to_str()
-                .and_then(|s| s.strip_prefix("gen-"))
-                .and_then(|s| s.parse().ok())
-                .ok_or("cannot resolve current generation")?
-        }
+        None => resolve_current(&fleet)?,
     };
     let src = fleet.join(gen_name(generation));
     let seats_dir = root.join("seats");
@@ -1182,13 +1239,7 @@ fn cmd_bench(opts: &Opts) -> Result<i32, String> {
     // Gate path: the same request the generated scripts make,
     // through the socket, against the gate's warm session. One
     // warm-up call first so both paths measure warm sessions.
-    let current = std::fs::read_link(root.join("fleet").join("current"))
-        .map_err(|e| format!("read current: {e}"))?;
-    let generation: u64 = current
-        .to_str()
-        .and_then(|s| s.strip_prefix("gen-"))
-        .and_then(|s| s.parse().ok())
-        .ok_or("cannot resolve current generation")?;
+    let generation: u64 = resolve_current(&root.join("fleet"))?;
     let request = json!({
         "server": server,
         "tool": tool,
@@ -1236,15 +1287,7 @@ fn cmd_census(opts: &Opts) -> Result<i32, String> {
         Some(g) => g
             .parse()
             .map_err(|e: std::num::ParseIntError| e.to_string())?,
-        None => {
-            let current = std::fs::read_link(root.join("fleet").join("current"))
-                .map_err(|e| format!("read current: {e}"))?;
-            current
-                .to_str()
-                .and_then(|s| s.strip_prefix("gen-"))
-                .and_then(|s| s.parse().ok())
-                .ok_or("cannot resolve current generation")?
-        }
+        None => resolve_current(&root.join("fleet"))?,
     };
     let path = root.join("fleet").join(gen_name(generation));
     let census = census_tree(&path)?;
@@ -1518,5 +1561,82 @@ fn cmd_id(args: &[String]) -> Result<i32, String> {
             print_json(&serde_json::to_value(&store.proposals).map_err(|e| e.to_string())?)
         }
         _ => Err(id_usage()),
+    }
+}
+
+// ---------------------------------------------------------------- tests
+
+#[cfg(test)]
+mod tests {
+    use super::{flip_current, resolve_current};
+    use std::path::PathBuf;
+
+    fn temp_fleet(tag: &str) -> PathBuf {
+        let dir =
+            std::env::temp_dir().join(format!("majorana-current-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn make_gen(fleet: &std::path::Path, n: u64) {
+        std::fs::create_dir_all(fleet.join(super::gen_name(n))).unwrap();
+    }
+
+    #[test]
+    fn flip_then_resolve_round_trip() {
+        let fleet = temp_fleet("roundtrip");
+        make_gen(&fleet, 7);
+        flip_current(&fleet, 7).unwrap();
+        assert_eq!(resolve_current(&fleet).unwrap(), 7);
+        // The pointer is a regular file, never a symlink.
+        let md = std::fs::symlink_metadata(fleet.join("CURRENT")).unwrap();
+        assert!(md.file_type().is_file());
+        assert!(!fleet.join("CURRENT.tmp").exists());
+    }
+
+    #[test]
+    fn flip_over_flip_and_roll_back() {
+        let fleet = temp_fleet("roll");
+        make_gen(&fleet, 1);
+        make_gen(&fleet, 2);
+        flip_current(&fleet, 1).unwrap();
+        flip_current(&fleet, 2).unwrap();
+        assert_eq!(resolve_current(&fleet).unwrap(), 2);
+        // Rollback is the same flip with the previous number.
+        flip_current(&fleet, 1).unwrap();
+        assert_eq!(resolve_current(&fleet).unwrap(), 1);
+    }
+
+    #[test]
+    fn missing_pointer_is_an_error() {
+        let fleet = temp_fleet("missing");
+        assert!(resolve_current(&fleet).is_err());
+    }
+
+    #[test]
+    fn corrupt_pointer_is_an_error() {
+        let fleet = temp_fleet("corrupt");
+        std::fs::write(fleet.join("CURRENT"), "gen-x\n").unwrap();
+        assert!(resolve_current(&fleet).is_err());
+        std::fs::write(fleet.join("CURRENT"), "").unwrap();
+        assert!(resolve_current(&fleet).is_err());
+    }
+
+    #[test]
+    fn dangling_generation_is_an_error() {
+        let fleet = temp_fleet("dangling");
+        std::fs::write(fleet.join("CURRENT"), "gen-0009\n").unwrap();
+        let err = resolve_current(&fleet).unwrap_err();
+        assert!(err.contains("does not exist"), "got: {err}");
+    }
+
+    #[test]
+    fn legacy_symlink_without_pointer_names_the_migration() {
+        let fleet = temp_fleet("legacy");
+        make_gen(&fleet, 3);
+        std::os::unix::fs::symlink("gen-0003", fleet.join("current")).unwrap();
+        let err = resolve_current(&fleet).unwrap_err();
+        assert!(err.contains("not migrated"), "got: {err}");
     }
 }
